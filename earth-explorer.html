@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Earth Explorer</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<link rel="stylesheet" href="https://cesium.com/downloads/cesiumjs/releases/1.133/Build/Cesium/Widgets/widgets.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cesium.com/downloads/cesiumjs/releases/1.133/Build/Cesium/Cesium.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body,#globe{width:100%;height:100%;overflow:hidden;background:#000;color:#fff;font:15px system-ui,sans-serif}
+button,input{font:600 15px system-ui,sans-serif;border:0;border-radius:10px;padding:10px 14px}
+button{background:#1f2a55e6;color:#fff;cursor:pointer}button.go{background:#e8622c}
+#hud{position:fixed;top:10px;left:10px;right:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start;z-index:5;pointer-events:none}
+#hud>*{pointer-events:auto}#info{background:#000a;border-radius:10px;padding:8px 12px;font-variant-numeric:tabular-nums;margin-right:auto}
+.pad{position:fixed;bottom:calc(34px + env(safe-area-inset-bottom));z-index:5;display:grid;grid-template-columns:repeat(3,58px);grid-auto-rows:54px;gap:6px;touch-action:none;user-select:none;-webkit-user-select:none}
+.pad button{padding:0;background:#0008;border:1px solid #fff6;font-size:13px}#left{left:8px}#right{right:8px;grid-template-columns:repeat(2,58px)}
+.panel{position:fixed;inset:0;z-index:20;background:#0a0e22f2;display:none;flex-direction:column;padding:14px;gap:10px;overflow:auto}
+.panel.open{display:flex}.row{display:flex;gap:8px;flex-wrap:wrap}
+#map{flex:1;min-height:260px;border-radius:12px}#q,#key{flex:1;min-width:180px}
+#card{margin:auto;max-width:520px;text-align:center;display:flex;flex-direction:column;gap:12px}
+#msg{position:fixed;top:120px;width:100%;text-align:center;z-index:6;font-weight:700;text-shadow:0 2px 5px #000;pointer-events:none;padding:0 12px}
+</style></head><body>
+<div id="globe"></div>
+<div id="hud"><div id="info">Loading…</div><button id="mapBtn">🗺️ Map (M)</button><button id="modeBtn">✈️ Plane</button><button id="passBtn">🛂 0/12</button><button id="pauseBtn">❚❚</button></div>
+<div id="msg"></div>
+<div class="pad" id="left"><span></span><button data-k="KeyW">FASTER<br>▲</button><span></span><button data-k="KeyA">◀ TURN</button><button data-k="KeyS">SLOWER<br>▼</button><button data-k="KeyD">TURN ▶</button></div>
+<div class="pad" id="right"><button data-k="Space">UP</button><button data-k="ArrowUp">LOOK ▲</button><button data-k="ShiftLeft">DOWN</button><button data-k="ArrowDown">LOOK ▼</button></div>
+
+<div class="panel" id="mapPanel">
+ <div class="row"><input id="q" placeholder="Search a city, address or landmark"><button class="go" id="find">Go</button><button id="closeMap">Close</button></div>
+ <div>Or tap anywhere on the map to travel there.</div><div id="map"></div>
+</div>
+<div class="panel" id="passPanel"><div class="row"><button id="closePass">Close</button></div><div id="list" class="row"></div></div>
+<div class="panel open" id="start"><div id="card">
+ <h1>🌍 Earth Explorer</h1>
+ <p>Fly, hover or walk anywhere on a satellite-imaged, 3D-terrain Earth. Find all 12 landmarks to fill your passport.</p>
+ <p><small>Keys: W/S speed · A/D turn · Space/Shift up/down · arrows look · M map · P pause</small></p>
+ <input id="key" type="password" placeholder="Optional: Google Maps API key for 3D buildings">
+ <button class="go" id="play">Start exploring</button>
+</div></div>
+
+<script>
+const $=id=>document.getElementById(id);
+const LANDMARKS=[['Statue of Liberty',40.6892,-74.0445],['Grand Canyon',36.0990,-112.1124],['Machu Picchu',-13.1631,-72.5450],['Christ the Redeemer',-22.9519,-43.2105],['Eiffel Tower',48.8584,2.2945],['Colosseum',41.8902,12.4922],['Pyramids of Giza',29.9792,31.1342],['Mount Kilimanjaro',-3.0674,37.3556],['Taj Mahal',27.1751,78.0421],['Mount Everest',27.9881,86.9250],['Mount Fuji',35.3606,138.7274],['Sydney Opera House',-33.8568,151.2153]];
+const MODES=[['✈️ Plane',250],['🚁 Drone',60],['🚶 Walk',6]];
+let found={};try{found=JSON.parse(localStorage.getItem('earthPass')||'{}')}catch(e){}
+let viewer,map,google3d=false,paused=true,mode=0,speed=250,groundH=0,frameN=0,last=0;
+const pos={lat:40.66,lon:-74.05,alt:600,heading:10,pitch:-15};
+const keys=new Set();
+let msgT;function say(s,ms=3000){$('msg').textContent=s;clearTimeout(msgT);msgT=setTimeout(()=>$('msg').textContent='',ms)}
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+
+async function init(){
+ const key=$('key').value.trim();
+ viewer=new Cesium.Viewer('globe',{baseLayer:false,baseLayerPicker:false,geocoder:false,animation:false,timeline:false,homeButton:false,sceneModePicker:false,navigationHelpButton:false,fullscreenButton:false,infoBox:false,selectionIndicator:false});
+ viewer.scene.screenSpaceCameraController.enableInputs=false;
+ const esri='https://services.arcgisonline.com/ArcGIS/rest/services/';
+ try{viewer.imageryLayers.add(Cesium.ImageryLayer.fromProviderAsync(Cesium.ArcGisMapServerImageryProvider.fromUrl(esri+'World_Imagery/MapServer')))}catch(e){say('Satellite imagery failed to load. Check your connection.',8000)}
+ try{viewer.terrainProvider=await Cesium.ArcGISTiledElevationTerrainProvider.fromUrl('https://elevation3d.arcgis.com/arcgis/rest/services/WorldElevation3D/Terrain3D/ImageServer')}catch(e){say('3D terrain unavailable, showing a flat globe.',6000)}
+ if(key){
+  try{const t=await Cesium.createGooglePhotorealistic3DTileset({key},{showCreditsOnScreen:true});viewer.scene.primitives.add(t);viewer.scene.globe.show=false;google3d=true}
+  catch(e){say('Google 3D did not load (check the key and billing). Using satellite view.',8000)}
+ }
+}
+function ground(){
+ const c=Cesium.Cartographic.fromDegrees(pos.lon,pos.lat);
+ let h;
+ if(google3d){if(frameN%10===0&&viewer.scene.sampleHeightSupported)h=viewer.scene.sampleHeight(c)}
+ else h=viewer.scene.globe.getHeight(c);
+ if(h!==undefined)groundH=h;
+}
+function travel(lat,lon,name){
+ pos.lat=clamp(lat,-85,85);pos.lon=lon;pos.heading=0;groundH=0;
+ // arrive high and a little south so the destination is in view
+ pos.alt=9500;pos.lat=clamp(lat-0.12,-85,85);pos.pitch=-32;
+ if(mode!==0)setMode(0);
+ closePanels();say('Arrived: '+(name||lat.toFixed(3)+', '+lon.toFixed(3))+'. Hold DOWN to descend.',4500);
+}
+function setMode(m){mode=m;speed=m===0?250:MODES[m][1];$('modeBtn').textContent=MODES[m][0];if(m===2)pos.pitch=0}
+function step(dt){
+ const k=c=>keys.has(c);
+ pos.heading=(pos.heading+((k('KeyD')?1:0)-(k('KeyA')?1:0))*55*dt+360)%360;
+ pos.pitch=clamp(pos.pitch+((k('ArrowUp')?1:0)-(k('ArrowDown')?1:0))*40*dt,-89,60);
+ let v;
+ if(mode===0){if(k('KeyW'))speed*=1+dt;if(k('KeyS'))speed*=1-dt;speed=clamp(speed,60,200000);v=speed}
+ else v=((k('KeyW')?1:0)-(k('KeyS')?1:0))*MODES[mode][1];
+ const h=pos.heading*Math.PI/180,R=6371000;
+ pos.lat=clamp(pos.lat+v*dt*Math.cos(h)/R*180/Math.PI,-85,85);
+ pos.lon+=v*dt*Math.sin(h)/(R*Math.cos(pos.lat*Math.PI/180))*180/Math.PI;
+ pos.lon=((pos.lon+540)%360)-180;
+ ground();
+ if(mode===2)pos.alt=groundH+2;
+ else{const climb=(k('Space')?1:0)-(k('ShiftLeft')||k('ShiftRight')?1:0);
+  pos.alt+=climb*Math.max(40,(pos.alt-groundH)*.8)*dt;pos.alt=clamp(pos.alt,groundH+10,20000000)}
+}
+function check(){
+ LANDMARKS.forEach(([n,la,lo])=>{
+  if(found[n])return;
+  const dy=(pos.lat-la)*111000,dx=(pos.lon-lo)*111000*Math.cos(la*Math.PI/180);
+  if(Math.hypot(dx,dy)<1500&&pos.alt-groundH<3000){found[n]=1;try{localStorage.setItem('earthPass',JSON.stringify(found))}catch(e){}say('🛂 Stamped: '+n);passport()}
+ });
+}
+function passport(){
+ $('passBtn').textContent='🛂 '+Object.keys(found).length+'/12';
+ $('list').innerHTML='';
+ LANDMARKS.forEach(([n,la,lo])=>{const b=document.createElement('button');b.textContent=(found[n]?'✅ ':'⬜ ')+n;b.onclick=()=>travel(la,lo,n);$('list').appendChild(b)});
+}
+function loop(t){
+ const dt=Math.min(.05,(t-last)/1000||0);last=t;frameN++;
+ if(!paused){
+  step(dt);check();
+  viewer.camera.setView({destination:Cesium.Cartesian3.fromDegrees(pos.lon,pos.lat,pos.alt),orientation:{heading:Cesium.Math.toRadians(pos.heading),pitch:Cesium.Math.toRadians(pos.pitch),roll:0}});
+  $('info').innerHTML=pos.lat.toFixed(4)+'°, '+pos.lon.toFixed(4)+'°<br>'+Math.max(0,Math.round(pos.alt-groundH))+' m above ground · '+Math.round((mode===0?speed:MODES[mode][1])*3.6)+' km/h';
+ }
+ requestAnimationFrame(loop);
+}
+function closePanels(){document.querySelectorAll('.panel').forEach(p=>p.classList.remove('open'));paused=false;keys.clear();$('pauseBtn').textContent='❚❚'}
+function openPanel(id){paused=true;keys.clear();document.querySelectorAll('.panel').forEach(p=>p.classList.toggle('open',p.id===id))}
+function openMap(){
+ openPanel('mapPanel');
+ if(!map){map=L.map('map',{worldCopyJump:true}).setView([pos.lat,pos.lon],3);
+  L.tileLayer('https://services.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',{maxZoom:18,attribution:'Tiles © Esri'}).addTo(map);
+  map.on('click',e=>{const p=e.latlng.wrap();travel(p.lat,p.lng)});}
+ setTimeout(()=>{map.invalidateSize();map.setView([pos.lat,pos.lon])},50);
+}
+async function search(){
+ const q=$('q').value.trim();if(!q)return;
+ try{const r=await fetch('https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?f=json&maxLocations=1&SingleLine='+encodeURIComponent(q));
+  const c=(await r.json()).candidates?.[0];if(!c)return say('No place found for that search.');
+  $('q').blur();travel(c.location.y,c.location.x,c.address)}
+ catch(e){say('Search failed. Tap the map instead.')}
+}
+function togglePause(){if(!viewer||document.querySelector('.panel.open'))return;paused=!paused;keys.clear();$('pauseBtn').textContent=paused?'▶':'❚❚';say(paused?'Paused':'',paused?1e7:1)}
+$('play').onclick=async()=>{$('play').textContent='Loading Earth…';$('play').disabled=true;
+ try{await init()}catch(e){$('play').textContent='Could not start: '+e.message;return}
+ closePanels();requestAnimationFrame(loop);say('Over New York. Open the map to go anywhere.',5000)};
+$('mapBtn').onclick=e=>{e.target.blur();if(viewer)openMap()};
+$('passBtn').onclick=e=>{e.target.blur();if(viewer)openPanel('passPanel')};
+$('modeBtn').onclick=e=>{e.target.blur();setMode((mode+1)%3)};
+$('pauseBtn').onclick=e=>{e.target.blur();togglePause()};
+$('closeMap').onclick=$('closePass').onclick=closePanels;
+$('find').onclick=search;$('q').onkeydown=e=>{if(e.key==='Enter')search()};
+addEventListener('keydown',e=>{
+ if(e.target.tagName==='INPUT')return;
+ if(e.code==='KeyM'&&viewer){$('mapPanel').classList.contains('open')?closePanels():openMap();return}
+ if(e.code==='KeyP'||e.code==='Escape'){togglePause();return}
+ if(!paused){keys.add(e.code);if(e.code==='Space'||e.code.startsWith('Arrow'))e.preventDefault()}
+});
+addEventListener('keyup',e=>keys.delete(e.code));addEventListener('blur',()=>keys.clear());
+document.querySelectorAll('.pad button').forEach(b=>{
+ b.onpointerdown=e=>{e.preventDefault();b.setPointerCapture(e.pointerId);keys.add(b.dataset.k)};
+ b.onpointerup=b.onpointercancel=b.onlostpointercapture=()=>keys.delete(b.dataset.k);
+ b.oncontextmenu=e=>e.preventDefault();
+});
+passport();
+</script></body></html>
